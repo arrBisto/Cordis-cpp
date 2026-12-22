@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: Linux x64 (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ clang
+
+      - name: Configure CMake (Release)
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORDIS_BUILD_TESTS=ON
+
+      - name: Build library and tests
+        run: cmake --build build --parallel
+
+      - name: Run unit test suite
+        run: ./build/cordis_tests
+
+  android-ndk-arm64:
+    name: Android NDK (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android NDK r27
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27
+          add-to-path: true
+
+      - name: Configure CMake for arm64-v8a (android-26)
+        run: |
+          cmake -B build-android-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORDIS_BUILD_TESTS=OFF \
+            -DCORDIS_BUILD_SHARED=OFF \
+            -DCMAKE_INSTALL_PREFIX=dist-android-arm64
+
+      - name: Build and install static library
+        run: |
+          cmake --build build-android-arm64 --parallel
+          cmake --install build-android-arm64
+
+      - name: Package arm64-v8a artifact
+        run: |
+          mkdir -p artifact-android-arm64
+          cp dist-android-arm64/lib/libcordis-cpp.a artifact-android-arm64/
+          cp -r include artifact-android-arm64/
+
+      - name: Upload Android NDK arm64-v8a artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cordis-cpp-android-arm64-v8a
+          path: artifact-android-arm64
+          if-no-files-found: error
+          retention-days: 30

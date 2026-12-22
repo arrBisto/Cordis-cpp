@@ -1,0 +1,39 @@
+# C++ build artifacts
+build/
+build-*/
+dist/
+dist-*/
+artifact-*/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.lib
+*.dll
+cordis_tests
+compile_commands.json
+.cache/
+
+# OS & editor files
+.DS_Store
+*.log
+
+# Environment secrets
+.env*
+
+# Preview shell files (excluded from C++ repository)
+node_modules/
+coverage/
+bun.lock
+package.json
+package-lock.json
+tsconfig.json
+vite.config.ts
+index.html
+metadata.json
+public/
+src/App.tsx
+src/index.css
+src/main.tsx
+src/vite-env.d.ts
