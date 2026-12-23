@@ -6,13 +6,13 @@ project(cordis-cpp
     LANGUAGES CXX
 )
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
 option(CORDIS_BUILD_TESTS "Build the Cordis-cpp unit test and benchmark suite" ON)
 option(CORDIS_BUILD_SHARED "Build Cordis-cpp as a shared library instead of static" OFF)
 option(CORDIS_INSTALL "Generate install and export targets" ON)
+
+if(CORDIS_BUILD_SHARED)
+    set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -57,24 +57,9 @@ if(ANDROID)
 endif()
 
 if(MSVC)
-    target_compile_options(cordis-cpp PRIVATE
-        /W4
-        /permissive-
-        /EHsc
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:RelWithDebInfo>:/O2 /Zi>
-    )
+    target_compile_options(cordis-cpp PRIVATE /W4 /permissive- /EHsc)
 else()
-    target_compile_options(cordis-cpp PRIVATE
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wconversion
-        -Wshadow
-        $<$<CONFIG:Release>:-O3>
-        $<$<CONFIG:RelWithDebInfo>:-O2 -g>
-        $<$<CONFIG:Debug>:-O0 -g>
-    )
+    target_compile_options(cordis-cpp PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
 set_target_properties(cordis-cpp PROPERTIES
@@ -90,14 +75,9 @@ if(CORDIS_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(cordis_tests PRIVATE cordis::cordis-cpp)
     target_compile_features(cordis_tests PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(cordis_tests PRIVATE
-            /W4
-            /permissive-
-            /EHsc
-            $<$<CONFIG:Release>:/O2>
-        )
+        target_compile_options(cordis_tests PRIVATE /W4 /permissive- /EHsc)
     else()
-        target_compile_options(cordis_tests PRIVATE -Wall -Wextra -Wpedantic $<$<CONFIG:Release>:-O3>)
+        target_compile_options(cordis_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME cordis_tests COMMAND cordis_tests)
 endif()

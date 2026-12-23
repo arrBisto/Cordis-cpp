@@ -99,8 +99,6 @@ std::shared_ptr<ServiceImpl> ServiceRegistry::get_impl_visible(
     }
 
     if (!owner->is_ready()) {
-        // Allow the providing fiber itself (or a fiber holding it committed)
-        // to read the service during its own LOADING phase.
         if (auto caller = ctx.fiber()) {
             if (caller->has_provision(name, impl->isolate) ||
                 caller->has_committed_service(name, impl->isolate)) {
@@ -134,6 +132,8 @@ Disposer ServiceRegistry::provide_erased(
     RealmId realm = kInvalidRealm;
     bool notify_now = false;
 
+    // Resolve/validate property kind and realm, then register provision on fiber
+    // BEFORE publishing impl in store_ so observers always see consistent state.
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         auto pit = props_.find(svc_name);
@@ -159,27 +159,43 @@ Disposer ServiceRegistry::provide_erased(
         auto sit = store_.find(realm);
         if (sit != store_.end() && sit->second && sit->second->active.load(std::memory_order_acquire)) {
             auto existing_owner = sit->second->owner.lock();
-            const std::string owner_name = existing_owner ? std::string(existing_owner->name()) : "unknown";
+            const std::string owner_name = existing_owner ? existing_owner->name() : "unknown";
             throw FiberError(
                 FiberErrorCode::ServiceConflict,
                 "service \"" + svc_name + "\" is already registered at <" + owner_name + ">"
             );
         }
+    }
 
-        impl = std::make_shared<ServiceImpl>(
-            svc_name,
-            realm,
-            type,
-            std::move(value),
-            ctx,
-            fiber,
-            std::move(check)
-        );
+    impl = std::make_shared<ServiceImpl>(
+        svc_name,
+        realm,
+        type,
+        std::move(value),
+        ctx,
+        fiber,
+        std::move(check)
+    );
+
+    // Publish provision on owning fiber prior to store_ insertion.
+    fiber->register_provision(impl);
+
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        auto sit = store_.find(realm);
+        if (sit != store_.end() && sit->second && sit->second->active.load(std::memory_order_acquire)) {
+            auto existing_owner = sit->second->owner.lock();
+            const std::string owner_name = existing_owner ? existing_owner->name() : "unknown";
+            lock.unlock();
+            fiber->unregister_provision(impl.get());
+            throw FiberError(
+                FiberErrorCode::ServiceConflict,
+                "service \"" + svc_name + "\" is already registered at <" + owner_name + ">"
+            );
+        }
         store_[realm] = impl;
         notify_now = fiber->is_ready();
     }
-
-    fiber->register_provision(impl);
 
     if (notify_now) {
         notify(svc_name, realm, true);
@@ -187,21 +203,27 @@ Disposer ServiceRegistry::provide_erased(
 
     const std::string label = "ctx.provide(\"" + svc_name + "\")";
     return fiber->effect(
-        [this, impl, svc_name, realm, weak_fiber = std::weak_ptr<Fiber>(fiber)]() {
-            impl->active.store(false, std::memory_order_release);
+        [this, svc_name, realm, weak_fiber = std::weak_ptr<Fiber>(fiber)]() {
+            std::shared_ptr<ServiceImpl> removed;
             {
                 std::unique_lock<std::shared_mutex> lock(mutex_);
                 auto it = store_.find(realm);
-                if (it != store_.end() && it->second == impl) {
-                    store_.erase(it);
+                if (it != store_.end() && it->second) {
+                    auto f = weak_fiber.lock();
+                    auto owner = it->second->owner.lock();
+                    if (!f || owner.get() == f.get()) {
+                        removed = it->second;
+                        removed->active.store(false, std::memory_order_release);
+                        store_.erase(it);
+                    }
                 }
             }
-            // Notify dependent fibers so they deterministically pause/unload
-            // and release their own LIFO effects before clearing this provision.
+            if (!removed) return;
+
             notify(svc_name, realm, false);
 
             if (auto f = weak_fiber.lock()) {
-                f->unregister_provision(impl.get());
+                f->unregister_provision(removed.get());
             }
         },
         label
@@ -218,10 +240,15 @@ bool ServiceRegistry::set_erased(
     auto fiber = ctx->fiber();
     if (!fiber) return false;
 
-    std::shared_ptr<ServiceImpl> impl;
+    std::shared_ptr<ServiceImpl> old_impl;
+    std::shared_ptr<ServiceImpl> new_impl;
+    RealmId realm = kInvalidRealm;
+
+    // Copy-on-write replacement keeps ServiceImpl::type and ServiceImpl::value
+    // completely immutable for lock-free concurrent readers holding old snapshots.
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        const RealmId realm = resolve_realm_locked(*ctx, name);
+        realm = resolve_realm_locked(*ctx, name);
         if (realm == kInvalidRealm) {
             throw FiberError(
                 FiberErrorCode::ServiceOwnership,
@@ -242,12 +269,25 @@ bool ServiceRegistry::set_erased(
                 "cannot set service \"" + std::string(name) + "\" owned by another fiber"
             );
         }
-        it->second->type = type;
-        it->second->value = std::move(value);
-        impl = it->second;
+
+        old_impl = it->second;
+        new_impl = std::make_shared<ServiceImpl>(
+            old_impl->name,
+            old_impl->isolate,
+            type,
+            std::move(value),
+            old_impl->ctx,
+            old_impl->owner,
+            old_impl->check
+        );
+        new_impl->dependents = old_impl->dependents;
+
+        old_impl->active.store(false, std::memory_order_release);
+        it->second = new_impl;
     }
 
-    notify(name, impl->isolate, true);
+    fiber->replace_provision(old_impl.get(), new_impl);
+    notify(name, realm, true);
     return true;
 }
 
@@ -334,7 +374,6 @@ void ServiceRegistry::notify(std::string_view name, RealmId realm, bool availabl
         fiber->on_service_change(name, realm);
     }
 
-    // Emit Cordis internal/service lifecycle event.
     if (auto events = root_events_.lock()) {
         try {
             events->emit("internal/service", std::string(name), available);

@@ -40,7 +40,7 @@ struct TransparentHash {
     }
 
     [[nodiscard]] size_t operator()(const char* s) const noexcept {
-        return std::hash<std::string_view>{}(s);
+        return s ? std::hash<std::string_view>{}(s) : 0;
     }
 };
 
@@ -176,8 +176,9 @@ public:
     }
 
     void detach() noexcept {
-        if (state_) {
-            state_->disposed.store(true, std::memory_order_release);
+        if (!state_) return;
+        bool expected = false;
+        if (state_->disposed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             state_->callback = nullptr;
         }
     }
@@ -502,6 +503,22 @@ struct FunctionTraits;
 
 template <typename R, typename... Args>
 struct FunctionTraits<R(*)(Args...)> {
+    using Return = R;
+    using ArgsTuple = std::tuple<Args...>;
+    using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
+    static constexpr size_t arity = sizeof...(Args);
+};
+
+template <typename R, typename... Args>
+struct FunctionTraits<R(*)(Args...) noexcept> {
+    using Return = R;
+    using ArgsTuple = std::tuple<Args...>;
+    using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
+    static constexpr size_t arity = sizeof...(Args);
+};
+
+template <typename R, typename... Args>
+struct FunctionTraits<R(Args...) noexcept> {
     using Return = R;
     using ArgsTuple = std::tuple<Args...>;
     using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;

@@ -34,13 +34,18 @@ struct EventOptions {
  * Typed event bus with reader-writer lock concurrency, heterogeneous
  * std::string_view lookup, prepend priority ordering, and automatic owner
  * Fiber cleanup via Disposer handles.
+ *
+ * Internal state is stored in a shared_ptr so Disposer handles that outlive
+ * the EventEmitter safely no-op via weak_ptr instead of dangling.
  */
 class EventEmitter {
 public:
     using FilterFn = std::function<bool(const Context&)>;
 
     explicit EventEmitter(std::weak_ptr<Context> owner = {}, std::string label = "ctx")
-        : owner_(std::move(owner)), label_(std::move(label)) {}
+        : owner_(std::move(owner)),
+          label_(std::move(label)),
+          state_(std::make_shared<State>()) {}
 
     EventEmitter(const EventEmitter&) = delete;
     EventEmitter& operator=(const EventEmitter&) = delete;
@@ -137,7 +142,7 @@ public:
         for (const auto& hook : hooks) {
             if (!try_claim(hook)) continue;
             if (hook->once) {
-                remove_hook(name, hook->id);
+                finalize_once(name, hook);
             }
             try {
                 hook->invoker(&norm_args);
@@ -167,7 +172,7 @@ public:
         for (const auto& hook : hooks) {
             if (!try_claim(hook)) continue;
             if (hook->once) {
-                remove_hook(name, hook->id);
+                finalize_once(name, hook);
             }
             std::any result = hook->invoker(&norm_args);
             if (!result.has_value()) continue;
@@ -202,7 +207,7 @@ public:
     }
 
     /**
-     * Asynchronous sequential middleware pipeline (Cordis v4 waterfall/cascade).
+     * Sequential middleware cascade (Cordis v4 waterfall/cascade).
      * Listeners receive `(Args..., std::function<R()>)` and call `next()` to
      * continue down the chain or return directly to short-circuit.
      */
@@ -228,7 +233,7 @@ public:
                 return dispatch(index + 1);
             }
             if (hook->once) {
-                remove_hook(name, hook->id);
+                finalize_once(name, hook);
             }
 
             auto called = std::make_shared<std::atomic<bool>>(false);
@@ -273,7 +278,7 @@ public:
         for (const auto& hook : hooks) {
             if (!try_claim(hook)) continue;
             if (hook->once) {
-                remove_hook(name, hook->id);
+                finalize_once(name, hook);
             }
             futures.push_back(std::async(std::launch::async, [hook, shared_args]() {
                 hook->invoker(shared_args.get());
@@ -311,6 +316,9 @@ private:
         bool once = false;
         std::atomic<bool> removed{false};
         std::atomic<bool> once_fired{false};
+        // Stored under State::mutex_ so once() cleanup removes the corresponding
+        // EffectEntry from owner->fiber()->effects_ immediately when triggered.
+        Disposer effect_disposer;
 
         Hook(
             uint64_t id_val,
@@ -328,6 +336,12 @@ private:
               invoker(std::move(fn)),
               global(is_global),
               once(is_once) {}
+    };
+
+    struct State {
+        mutable std::shared_mutex mutex;
+        std::atomic<uint64_t> next_id{1};
+        StringMap<std::vector<std::shared_ptr<Hook>>> hooks;
     };
 
     template <typename RawReturn, typename RawArgsTuple, typename Fn, typename NormArgsTuple>
@@ -378,6 +392,8 @@ private:
         return true;
     }
 
+    void finalize_once(std::string_view name, const std::shared_ptr<Hook>& hook) const noexcept;
+
     Disposer register_hook(
         const std::shared_ptr<Context>& owner,
         std::string_view name,
@@ -394,13 +410,15 @@ private:
         const FilterFn& filter
     ) const;
 
-    void remove_hook(std::string_view name, uint64_t hook_id) const noexcept;
+    static void remove_hook_from_state(
+        const std::shared_ptr<State>& state,
+        std::string_view name,
+        uint64_t hook_id
+    ) noexcept;
 
     std::weak_ptr<Context> owner_;
     std::string label_;
-    mutable std::shared_mutex mutex_;
-    mutable std::atomic<uint64_t> next_id_{1};
-    mutable StringMap<std::vector<std::shared_ptr<Hook>>> hooks_;
+    std::shared_ptr<State> state_;
 };
 
 } // namespace cordis

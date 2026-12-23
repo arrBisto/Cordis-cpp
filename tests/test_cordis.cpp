@@ -87,6 +87,23 @@ struct CustomService : public Service {
         : Service(std::move(ctx), "custom.svc"), value(v) {}
 };
 
+struct LifetimePlugin {
+    static inline bool alive_during_teardown = false;
+    static inline bool destroyed = false;
+    int magic = 0x5A5A;
+
+    ~LifetimePlugin() {
+        magic = 0;
+        destroyed = true;
+    }
+
+    void apply(Context& ctx) {
+        ctx.effect([this]() {
+            alive_during_teardown = (!destroyed && magic == 0x5A5A);
+        }, "instance.effect");
+    }
+};
+
 void test_context_isolation_and_exclusion() {
     auto root = Context::create();
     auto logger_root = std::make_shared<LoggerService>("root");
@@ -468,14 +485,16 @@ void test_concurrent_reads_and_writes() {
     });
 
     constexpr int kReaderThreads = 4;
+    std::atomic<int> readers_ready{0};
     std::vector<std::thread> readers;
     readers.reserve(kReaderThreads);
 
     for (int t = 0; t < kReaderThreads; ++t) {
         readers.emplace_back([&]() {
+            readers_ready.fetch_add(1, std::memory_order_acq_rel);
             uint64_t local_reads = 0;
             uint64_t local_emits = 0;
-            while (!stop.load(std::memory_order_relaxed)) {
+            while (!stop.load(std::memory_order_relaxed) || local_reads < 500) {
                 auto svc = root->get<LoggerService>("logger");
                 if (svc) {
                     svc->log("read");
@@ -491,8 +510,11 @@ void test_concurrent_reads_and_writes() {
         });
     }
 
-    // Writer thread repeatedly hot-swaps a secondary isolated service and registers/disposes plugins.
+    // Writer thread waits until all readers are running, then repeatedly swaps.
     std::thread writer([&]() {
+        while (readers_ready.load(std::memory_order_acquire) < kReaderThreads) {
+            std::this_thread::yield();
+        }
         for (int i = 0; i < 60; ++i) {
             auto ctx = root->isolate("ephemeral");
             auto d = ctx->provide<TokenizerService>("ephemeral", std::make_shared<TokenizerService>(i));
@@ -541,6 +563,145 @@ void test_concurrent_reads_and_writes() {
     ++g_tests_passed;
 }
 
+void test_edge_cases_and_safety_invariants() {
+    auto root = Context::create();
+
+    // 1. Plugin throwing mid-apply() unwinds partial ResourceGuards in LIFO order.
+    std::vector<std::string> partial_order;
+    std::string reported_error;
+    auto err_disp = root->components().on_error([&](const std::shared_ptr<Fiber>&, std::string_view msg) {
+        reported_error = std::string(msg);
+    });
+    auto failing = root->plugin([&](Context& ctx) {
+        ctx.effect(ResourceGuard([&]() { partial_order.push_back("first"); }, "p.first", 1024));
+        ctx.effect(ResourceGuard([&]() { partial_order.push_back("second"); }, "p.second", 2048));
+        throw std::runtime_error("boom mid-apply");
+    }, {}, "failing.plugin");
+    CHECK(failing->state() == FiberState::FAILED);
+    CHECK(failing->tracked_bytes() == 0);
+    CHECK(partial_order.size() == 2 && partial_order[0] == "second" && partial_order[1] == "first");
+    CHECK(reported_error == "boom mid-apply");
+    CHECK(failing->snapshot().error == "boom mid-apply");
+    failing->dispose();
+    err_disp();
+
+    // 2. Copy-on-write set() updates service safely under concurrent reads and
+    //    preserves cleanup through the original provide() disposer.
+    auto d_ver = root->provide("versioned", std::make_shared<TokenizerService>(10));
+    std::atomic<bool> stop_set{false};
+    std::thread reader([&]() {
+        while (!stop_set.load(std::memory_order_acquire)) {
+            auto s = root->get<TokenizerService>("versioned");
+            if (s) {
+                CHECK(s->vocab_size >= 10);
+            }
+        }
+    });
+    for (int v = 11; v <= 30; ++v) {
+        CHECK(root->set("versioned", std::make_shared<TokenizerService>(v)));
+    }
+    stop_set.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(root->get<TokenizerService>("versioned")->vocab_size == 30);
+    d_ver();
+    CHECK(!root->has("versioned"));
+
+    // 3. waterfall() throws when next() is invoked multiple times.
+    auto wf_bad = root->on("double.next", [](int, std::function<int()> next) -> int {
+        (void)next();
+        return next();
+    });
+    bool threw_double_next = false;
+    try {
+        (void)root->waterfall<int>("double.next", []() { return 1; }, 0);
+    } catch (const std::runtime_error&) {
+        threw_double_next = true;
+    }
+    CHECK(threw_double_next);
+    wf_bad();
+
+    // 4. once() listener removes its EffectEntry from owner Fiber immediately.
+    auto once_fiber = root->plugin([](Context& ctx) {
+        ctx.once("one.shot", [](int) {});
+    }, {}, "once.owner");
+    CHECK(once_fiber->effect_labels().size() == 1);
+    root->emit("one.shot", 7);
+    CHECK(once_fiber->effect_labels().empty());
+    once_fiber->dispose();
+
+    // 5. plugin.instance LIFO teardown keeps `this` alive for effects registered in apply().
+    LifetimePlugin::alive_during_teardown = false;
+    LifetimePlugin::destroyed = false;
+    auto lp_fiber = root->plugin<LifetimePlugin>();
+    lp_fiber->dispose();
+    CHECK(LifetimePlugin::alive_during_teardown);
+    CHECK(LifetimePlugin::destroyed);
+
+    // 6. Disposers safely no-op if EventEmitter or ComponentRegistry is destroyed first.
+    Disposer orphan_event_disp;
+    {
+        EventEmitter temp_emitter({}, "temp");
+        orphan_event_disp = temp_emitter.on("x", []() {});
+    }
+    orphan_event_disp(); // Must not dereference freed EventEmitter
+
+    Disposer orphan_obs_disp;
+    {
+        ComponentRegistry temp_reg;
+        orphan_obs_disp = temp_reg.on_error([](const std::shared_ptr<Fiber>&, std::string_view) {});
+    }
+    orphan_obs_disp(); // Must not dereference freed ComponentRegistry
+
+    // 7. Service::check(const Context&) is auto-wired on provide<T>().
+    struct GatedService : public Service {
+        bool allow = true;
+        explicit GatedService(std::shared_ptr<Context> ctx) : Service(std::move(ctx), "gated") {}
+        bool check(const Context& c) const override {
+            return allow && !c.is_excluded("allow.gate");
+        }
+    };
+    auto gated = std::make_shared<GatedService>(root);
+    auto d_gated = root->provide("gated", gated);
+    int gated_boots = 0;
+    auto f_ok = root->inject(make_inject({"gated"}), [&](Context&) { ++gated_boots; }, "gated.ok");
+    auto f_blocked = root->exclude("allow.gate")->inject(make_inject({"gated"}), [&](Context&) { ++gated_boots; }, "gated.no");
+    CHECK(f_ok->state() == FiberState::ACTIVE);
+    CHECK(f_blocked->state() == FiberState::PENDING);
+    CHECK(gated_boots == 1);
+    f_blocked->dispose();
+    f_ok->dispose();
+    d_gated();
+
+    // 8. Repeated replace<OldP>() with new_name keeps tracking the component runtime.
+    struct MultiReplace {
+        void apply(Context&) {}
+    };
+    int mr_stage = 0;
+    auto mr = root->plugin<MultiReplace>();
+    CHECK(root->components().replace<MultiReplace>({}, [&](const std::shared_ptr<Context>&) { mr_stage = 2; }, "mr.v2") == 1);
+    CHECK(mr->name() == "mr.v2" && mr_stage == 2);
+    CHECK(root->components().replace<MultiReplace>({}, [&](const std::shared_ptr<Context>&) { mr_stage = 3; }, "mr.v3") == 1);
+    CHECK(mr->name() == "mr.v3" && mr_stage == 3);
+    mr->dispose();
+
+    // 9. TransparentHash safely hashes nullptr const char*.
+    TransparentHash th;
+    CHECK(th(static_cast<const char*>(nullptr)) == 0);
+
+    // 10. noexcept function pointer works with EventEmitter::on().
+    int noexcept_hits = 0;
+    static int* g_noexcept_hits = nullptr;
+    g_noexcept_hits = &noexcept_hits;
+    auto noexcept_fn = +[](int v) noexcept { *g_noexcept_hits += v; };
+    auto d_ne = root->on("noexcept.ev", noexcept_fn);
+    root->emit("noexcept.ev", 4);
+    CHECK(noexcept_hits == 4);
+    d_ne();
+
+    ++g_tests_passed;
+    std::cout << "[PASS] test_edge_cases_and_safety_invariants\n";
+}
+
 } // namespace
 
 int main() {
@@ -549,6 +710,7 @@ int main() {
     test_hotswap_and_lifo_resource_guards();
     test_event_pipelines();
     test_concurrent_reads_and_writes();
+    test_edge_cases_and_safety_invariants();
 
     std::cout << "All " << g_tests_passed << " Cordis-cpp test suites passed.\n";
     return 0;

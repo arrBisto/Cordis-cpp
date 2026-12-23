@@ -193,14 +193,16 @@ public:
             [](const std::shared_ptr<Context>& c) {
                 if constexpr (CordisApplyPlugin<PluginT>) {
                     auto instance = std::make_shared<PluginT>();
-                    instance->apply(*c);
+                    // Register instance hold BEFORE apply() so LIFO teardown releases
+                    // effects created inside apply() while `this` is still alive.
                     c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
+                    instance->apply(*c);
                 } else {
                     auto instance = std::make_shared<PluginT>(*c);
+                    c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
                     if constexpr (detail::HasInitMethod<PluginT>::value) {
                         instance->init();
                     }
-                    c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
                 }
             },
             std::move(resolved_name)
@@ -251,14 +253,16 @@ public:
             [cfg = std::move(cfg)](const std::shared_ptr<Context>& c) {
                 if constexpr (CordisConfigurableApplyPlugin<PluginT, Config>) {
                     auto instance = std::make_shared<PluginT>();
-                    instance->apply(*c, *cfg);
+                    // Register instance hold BEFORE apply() so LIFO teardown releases
+                    // effects created inside apply() while `this` is still alive.
                     c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
+                    instance->apply(*c, *cfg);
                 } else {
                     auto instance = std::make_shared<PluginT>(*c, *cfg);
+                    c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
                     if constexpr (detail::HasInitMethod<PluginT>::value) {
                         instance->init();
                     }
-                    c->effect([instance]() mutable { instance.reset(); }, "plugin.instance");
                 }
             },
             std::move(resolved_name)
@@ -326,7 +330,9 @@ public:
     }
 
     /**
-     * Dispose the active Fiber attached to this Context.
+     * Dispose the underlying Fiber attached to this Context.
+     * Because extend(), isolate(), and exclude() inherit the parent's Fiber,
+     * calling dispose() on a derived branch disposes that shared Fiber.
      */
     void dispose();
 

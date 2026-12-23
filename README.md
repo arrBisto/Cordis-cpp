@@ -94,7 +94,7 @@ target_link_libraries(my_engine PRIVATE cordis::cordis-cpp)
 include(FetchContent)
 FetchContent_Declare(
     cordis-cpp
-    GIT_REPOSITORY https://github.com/your-org/cordis-cpp.git
+    GIT_REPOSITORY https://github.com/arrBisto/Cordis-cpp.git
     GIT_TAG main
 )
 FetchContent_MakeAvailable(cordis-cpp)
@@ -227,6 +227,16 @@ void setup_events(cordis::Context& ctx) {
     ctx.parallel("metrics/flush", 1);
 }
 ```
+
+> **Note on `Context::dispose()`**: Derived branches returned by `extend()`, `isolate()`, and `exclude()` share the parent's underlying `Fiber`. Calling `dispose()` on a branch disposes that shared `Fiber`.
+
+## Performance
+
+Measured by `cordis_tests` (compiled with `-std=c++20 -O3`, Linux x64, GCC 12.2.0):
+
+| Benchmark | Result |
+| --- | --- |
+| Uncontended `ctx->get<T>("logger")` (`std::string_view` heterogeneous lookup, `std::shared_lock`) | ~75 ns/op (200,000 iterations) |
 
 ## License
 

@@ -85,13 +85,13 @@ public:
     Fiber& operator=(const Fiber&) = delete;
 
     [[nodiscard]] uint64_t id() const noexcept { return id_; }
-    [[nodiscard]] std::string_view name() const noexcept { return name_; }
+    [[nodiscard]] std::string name() const;
     [[nodiscard]] std::shared_ptr<Context> ctx() const noexcept {
         return is_root_ ? root_ctx_weak_.lock() : ctx_;
     }
     [[nodiscard]] std::shared_ptr<Context> parent_ctx() const noexcept { return parent_ctx_.lock(); }
     [[nodiscard]] std::shared_ptr<Fiber> parent_fiber() const noexcept { return parent_fiber_.lock(); }
-    [[nodiscard]] std::shared_ptr<ComponentRuntime> runtime() const noexcept { return runtime_; }
+    [[nodiscard]] std::shared_ptr<ComponentRuntime> runtime() const;
 
     [[nodiscard]] FiberState state() const noexcept {
         return state_.load(std::memory_order_acquire);
@@ -176,6 +176,7 @@ public:
     void on_service_change(std::string_view name, RealmId realm);
     void register_provision(const std::shared_ptr<ServiceImpl>& impl);
     void unregister_provision(const ServiceImpl* impl) noexcept;
+    void replace_provision(const ServiceImpl* old_impl, const std::shared_ptr<ServiceImpl>& new_impl);
     [[nodiscard]] bool has_committed_service(std::string_view name, RealmId realm) const noexcept;
     [[nodiscard]] bool has_provision(std::string_view name, RealmId realm) const noexcept;
     void add_child_fiber(const std::shared_ptr<Fiber>& child);
@@ -186,6 +187,7 @@ private:
         uint64_t id = 0;
         std::string label;
         size_t bytes = 0;
+        std::shared_ptr<std::atomic<bool>> bytes_released;
         std::function<void()> disposer;
         Disposer handle;
     };

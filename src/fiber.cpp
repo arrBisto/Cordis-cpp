@@ -10,6 +10,12 @@
 #if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
 #include <sys/mman.h>
 #define CORDIS_HAS_POSIX_MMAP 1
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#define CORDIS_HAS_WIN32_VIRTUAL_ALLOC 1
 #endif
 
 namespace cordis {
@@ -34,6 +40,21 @@ MmapHandle MmapHandle::allocate_anonymous(size_t bytes, std::string_view label) 
         [](void* p, size_t len) {
             if (p && len > 0) {
                 ::munmap(p, len);
+            }
+        },
+        std::string(label)
+    );
+#elif defined(CORDIS_HAS_WIN32_VIRTUAL_ALLOC)
+    void* ptr = ::VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ptr) {
+        return {};
+    }
+    return MmapHandle(
+        ptr,
+        bytes,
+        [](void* p, size_t) {
+            if (p) {
+                ::VirtualFree(p, 0, MEM_RELEASE);
             }
         },
         std::string(label)
@@ -71,6 +92,16 @@ Fiber::~Fiber() {
         } catch (...) {
         }
     }
+}
+
+std::string Fiber::name() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return name_;
+}
+
+std::shared_ptr<ComponentRuntime> Fiber::runtime() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runtime_;
 }
 
 std::shared_ptr<Fiber> Fiber::create_root(const std::shared_ptr<Context>& root_ctx) {
@@ -122,15 +153,15 @@ void Fiber::init_child(const std::shared_ptr<Context>& parent_ctx, InjectList in
         pf->add_child_fiber(self);
     }
 
-    if (runtime_) {
-        ctx_->components().track_fiber(runtime_, self);
+    std::shared_ptr<ComponentRuntime> rt = runtime();
+    if (rt) {
+        ctx_->components().track_fiber(rt, self);
     }
 
     set_inject_internal(std::move(inject));
 
-    // Register permanent disposal hook on the parent fiber's LIFO effect stack.
     if (auto pf = parent_fiber_.lock()) {
-        const std::string label = "ctx.plugin(" + name_ + ")";
+        const std::string label = "ctx.plugin(" + name() + ")";
         pf->effect(
             [weak_self = std::weak_ptr<Fiber>(self)]() {
                 if (auto f = weak_self.lock()) {
@@ -148,7 +179,7 @@ void Fiber::assert_live() const {
     if (!is_live()) {
         throw FiberError(
             FiberErrorCode::NotLive,
-            "fiber <" + name_ + "> is not live (state: " + std::string(to_string(state())) + ")"
+            "fiber <" + name() + "> is not live (state: " + std::string(to_string(state())) + ")"
         );
     }
 }
@@ -170,11 +201,7 @@ Disposer Fiber::effect(std::function<void()> disposer, std::string_view label) {
             std::lock_guard<std::mutex> lock(self->mutex_);
             for (auto it = self->effects_.begin(); it != self->effects_.end(); ++it) {
                 if (it->id == eid) {
-                    const size_t bytes = it->bytes;
                     self->effects_.erase(it);
-                    if (bytes > 0) {
-                        self->tracked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
-                    }
                     break;
                 }
             }
@@ -195,6 +222,7 @@ Disposer Fiber::effect(std::function<void()> disposer, std::string_view label) {
             std::move(effect_label),
             0,
             nullptr,
+            nullptr,
             handle
         });
     }
@@ -213,19 +241,27 @@ Disposer Fiber::effect(ResourceGuard guard) {
     std::string effect_label(guard.label().empty() ? "resource.guard" : guard.label());
 
     auto shared_guard = std::make_shared<ResourceGuard>(std::move(guard));
+    // Single atomic flag per effect ensures tracked_bytes_ is decremented
+    // exactly once across manual disposal and drain_effects().
+    auto bytes_released = std::make_shared<std::atomic<bool>>(false);
     tracked_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
 
     auto self_weak = std::weak_ptr<Fiber>(shared_from_this());
 
-    Disposer handle([self_weak, eid, shared_guard, bytes]() {
+    Disposer handle([self_weak, eid, shared_guard, bytes_released, bytes]() {
         if (auto self = self_weak.lock()) {
-            std::lock_guard<std::mutex> lock(self->mutex_);
-            for (auto it = self->effects_.begin(); it != self->effects_.end(); ++it) {
-                if (it->id == eid) {
-                    self->effects_.erase(it);
-                    self->tracked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
-                    break;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                for (auto it = self->effects_.begin(); it != self->effects_.end(); ++it) {
+                    if (it->id == eid) {
+                        self->effects_.erase(it);
+                        break;
+                    }
                 }
+            }
+            bool expected = false;
+            if (bytes > 0 && bytes_released->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                self->tracked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
             }
         }
         shared_guard->release();
@@ -237,7 +273,8 @@ Disposer Fiber::effect(ResourceGuard guard) {
             eid,
             std::move(effect_label),
             bytes,
-            [shared_guard]() { shared_guard->release(); },
+            bytes_released,
+            nullptr,
             handle
         });
     }
@@ -255,7 +292,6 @@ Disposer Fiber::effect(MmapHandle&& handle, std::string_view label) {
         resolved = "mmap.region";
     }
     ResourceGuard guard = std::move(handle).into_guard();
-    // Re-wrap to preserve caller-supplied label when provided.
     const size_t bytes = guard.bytes();
     auto shared_guard = std::make_shared<ResourceGuard>(std::move(guard));
     return effect(ResourceGuard([shared_guard]() { shared_guard->release(); }, std::move(resolved), bytes));
@@ -319,7 +355,8 @@ void Fiber::dispose() {
 
     epoch_.fetch_add(1, std::memory_order_acq_rel);
 
-    if (auto my_ctx = ctx()) {
+    auto my_ctx = ctx();
+    if (my_ctx) {
         InjectList deps;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -337,10 +374,9 @@ void Fiber::dispose() {
         pf->remove_child_fiber(this);
     }
 
-    if (runtime_) {
-        if (auto my_ctx = ctx()) {
-            my_ctx->components().untrack_fiber(runtime_, this);
-        }
+    std::shared_ptr<ComponentRuntime> rt = runtime();
+    if (rt && my_ctx) {
+        my_ctx->components().untrack_fiber(rt, this);
     }
 }
 
@@ -349,10 +385,12 @@ void Fiber::replace_runtime(std::shared_ptr<ComponentRuntime> runtime, InjectLis
 
     auto self = shared_from_this();
     std::shared_ptr<ComponentRuntime> old_runtime;
+    std::shared_ptr<ComponentRuntime> new_runtime;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         old_runtime = runtime_;
         runtime_ = std::move(runtime);
+        new_runtime = runtime_;
         exec_ = std::move(exec);
         if (runtime_ && !runtime_->name.empty()) {
             name_ = runtime_->name;
@@ -360,12 +398,14 @@ void Fiber::replace_runtime(std::shared_ptr<ComponentRuntime> runtime, InjectLis
         last_error_.clear();
     }
 
-    if (old_runtime != runtime_ && ctx_) {
-        if (old_runtime) {
-            ctx_->components().untrack_fiber(old_runtime, this);
-        }
-        if (runtime_) {
-            ctx_->components().track_fiber(runtime_, self);
+    if (old_runtime != new_runtime) {
+        if (auto my_ctx = ctx()) {
+            if (old_runtime) {
+                my_ctx->components().untrack_fiber(old_runtime, this);
+            }
+            if (new_runtime) {
+                my_ctx->components().track_fiber(new_runtime, self);
+            }
         }
     }
 
@@ -390,11 +430,11 @@ void Fiber::on_service_change(std::string_view name, RealmId realm) {
     }
     if (!relevant) return;
 
-    if (ctx_) {
-        const RealmId my_realm = ctx_->realm_for(name);
+    if (auto my_ctx = ctx()) {
+        const RealmId my_realm = my_ctx->realm_for(name);
         const RealmId effective_realm = my_realm != kInvalidRealm
             ? my_realm
-            : ctx_->services().find_root_realm(name);
+            : my_ctx->services().find_root_realm(name);
         if (effective_realm != kInvalidRealm && effective_realm != realm) {
             return;
         }
@@ -404,65 +444,73 @@ void Fiber::on_service_change(std::string_view name, RealmId realm) {
 }
 
 void Fiber::evaluate() {
-    // Serialize transitions per fiber while allowing re-entrant notifications
-    // to request a follow-up evaluation pass after the current phase exits.
-    bool expected = false;
-    if (!transition_busy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        reevaluate_pending_.store(true, std::memory_order_release);
-        return;
-    }
-
-    do {
-        reevaluate_pending_.store(false, std::memory_order_release);
-
-        if (is_disposed()) {
-            if (state() != FiberState::DISPOSED) {
-                unload(true);
-            }
-            break;
+    for (;;) {
+        bool expected = false;
+        if (!transition_busy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            reevaluate_pending_.store(true, std::memory_order_seq_cst);
+            return;
         }
 
-        const auto current = state();
-        if (current == FiberState::ACTIVE) {
-            if (!committed_still_valid()) {
-                unload(false);
-                if (!is_disposed() && check_all_dependencies()) {
+        do {
+            reevaluate_pending_.store(false, std::memory_order_seq_cst);
+
+            if (is_disposed()) {
+                if (state() != FiberState::DISPOSED) {
+                    unload(true);
+                }
+                break;
+            }
+
+            const auto current = state();
+            if (current == FiberState::ACTIVE) {
+                if (!committed_still_valid()) {
+                    unload(false);
+                    if (!is_disposed() && check_all_dependencies()) {
+                        load();
+                    }
+                }
+            } else if (current == FiberState::PENDING) {
+                if (check_all_dependencies()) {
                     load();
                 }
             }
-        } else if (current == FiberState::PENDING) {
-            if (check_all_dependencies()) {
-                load();
-            }
-        }
-    } while (reevaluate_pending_.load(std::memory_order_acquire));
+        } while (reevaluate_pending_.load(std::memory_order_seq_cst));
 
-    transition_busy_.store(false, std::memory_order_release);
+        transition_busy_.store(false, std::memory_order_seq_cst);
+
+        // Close re-entrancy race window: if another thread requested re-evaluation
+        // between exiting the inner loop and releasing transition_busy_, re-acquire.
+        if (!reevaluate_pending_.load(std::memory_order_seq_cst)) {
+            return;
+        }
+    }
 }
 
 void Fiber::load() {
     auto my_ctx = ctx();
-    if (is_disposed() || !exec_ || !my_ctx) return;
+    if (is_disposed() || !my_ctx) return;
+
+    InjectList deps;
+    ExecuteFn exec_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!exec_) return;
+        deps = inject_;
+        exec_copy = exec_;
+    }
 
     auto self = shared_from_this();
     auto& services = my_ctx->services();
 
-    // Commit current dependency implementations before executing plugin body.
-    InjectList deps;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        deps = inject_;
-    }
-
     StringMap<std::shared_ptr<ServiceImpl>> next_committed;
     for (const auto& dep : deps) {
-        auto impl = services.resolve_impl(*ctx_, dep, true);
+        auto impl = services.resolve_impl(*my_ctx, dep, true);
         if (!impl || !impl->active.load(std::memory_order_acquire)) {
             return;
         }
         if (impl->check) {
             try {
-                if (!impl->check(*ctx_)) {
+                if (!impl->check(*my_ctx)) {
                     return;
                 }
             } catch (...) {
@@ -484,16 +532,10 @@ void Fiber::load() {
     const uint64_t my_epoch = epoch_.load(std::memory_order_acquire);
     transition_state(FiberState::LOADING);
 
-    ExecuteFn exec_copy;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        exec_copy = exec_;
-    }
-
     bool failed = false;
     std::string error_msg;
     try {
-        exec_copy(ctx_);
+        exec_copy(my_ctx);
     } catch (const std::exception& ex) {
         failed = true;
         error_msg = ex.what();
@@ -547,10 +589,8 @@ void Fiber::unload(bool permanent) {
 
     transition_state(FiberState::DISPOSING);
 
-    // First notify dependents that provisions owned by this fiber are leaving ACTIVE.
     notify_provisions(false);
 
-    // Dispose child fibers in strict reverse registration order (LIFO).
     std::vector<std::shared_ptr<Fiber>> child_snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -566,10 +606,7 @@ void Fiber::unload(bool permanent) {
         child->dispose();
     }
 
-    // Drain all registered effects and resource guards in strict LIFO order.
     drain_effects();
-
-    // Release committed dependency bindings.
     release_committed();
 
     transition_state(permanent ? FiberState::DISPOSED : FiberState::PENDING);
@@ -577,23 +614,23 @@ void Fiber::unload(bool permanent) {
 
 void Fiber::drain_effects() {
     std::vector<EffectEntry> stack;
-    size_t drained_bytes = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (effects_.empty()) return;
         stack = std::move(effects_);
         effects_.clear();
-        for (const auto& entry : stack) {
-            drained_bytes += entry.bytes;
-        }
-    }
-
-    if (drained_bytes > 0) {
-        tracked_bytes_.fetch_sub(drained_bytes, std::memory_order_acq_rel);
     }
 
     // Execute strictly in reverse registration order (LIFO) outside mutex_.
+    // Each effect's Disposer handles tracked_bytes_ accounting via its atomic
+    // bytes_released flag, eliminating double-subtraction risks.
     for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+        if (it->bytes > 0 && it->bytes_released) {
+            bool expected = false;
+            if (it->bytes_released->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                tracked_bytes_.fetch_sub(it->bytes, std::memory_order_acq_rel);
+            }
+        }
         try {
             if (it->handle) {
                 it->handle();
@@ -643,19 +680,27 @@ void Fiber::transition_state(FiberState next_state) {
     const FiberState old_state = state_.exchange(next_state, std::memory_order_acq_rel);
     if (old_state == next_state) return;
 
-    if (ctx_) {
-        ctx_->components().emit_status(shared_from_this(), old_state);
+    // Avoid throwing std::bad_weak_ptr when transitioning inside ~Fiber().
+    auto self = weak_from_this().lock();
+    if (!self) return;
+
+    if (auto my_ctx = ctx()) {
+        my_ctx->components().emit_status(self, old_state);
     }
 }
 
 void Fiber::report_error(std::string_view message) {
-    if (ctx_) {
-        ctx_->components().emit_error(shared_from_this(), message);
+    auto self = weak_from_this().lock();
+    if (!self) return;
+
+    if (auto my_ctx = ctx()) {
+        my_ctx->components().emit_error(self, message);
     }
 }
 
 bool Fiber::check_all_dependencies(std::vector<std::string>* missing_out) const {
-    if (!ctx_) return false;
+    auto my_ctx = ctx();
+    if (!my_ctx) return false;
     InjectList deps;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -663,13 +708,13 @@ bool Fiber::check_all_dependencies(std::vector<std::string>* missing_out) const 
     }
 
     bool all_ok = true;
-    auto& services = ctx_->services();
+    auto& services = my_ctx->services();
     for (const auto& dep : deps) {
-        auto impl = services.resolve_impl(*ctx_, dep, true);
+        auto impl = services.resolve_impl(*my_ctx, dep, true);
         bool ok = impl && impl->active.load(std::memory_order_acquire);
         if (ok && impl->check) {
             try {
-                ok = impl->check(*ctx_);
+                ok = impl->check(*my_ctx);
             } catch (...) {
                 ok = false;
             }
@@ -687,7 +732,8 @@ bool Fiber::check_all_dependencies(std::vector<std::string>* missing_out) const 
 }
 
 bool Fiber::committed_still_valid() const {
-    if (!ctx_) return false;
+    auto my_ctx = ctx();
+    if (!my_ctx) return false;
 
     StringMap<std::shared_ptr<ServiceImpl>> snap;
     InjectList deps;
@@ -697,19 +743,19 @@ bool Fiber::committed_still_valid() const {
         deps = inject_;
     }
 
-    auto& services = ctx_->services();
+    auto& services = my_ctx->services();
     for (const auto& dep : deps) {
         auto cit = snap.find(dep);
         if (cit == snap.end()) {
             return false;
         }
-        auto current = services.resolve_impl(*ctx_, dep, true);
+        auto current = services.resolve_impl(*my_ctx, dep, true);
         if (!current || current != cit->second || !current->active.load(std::memory_order_acquire)) {
             return false;
         }
         if (current->check) {
             try {
-                if (!current->check(*ctx_)) {
+                if (!current->check(*my_ctx)) {
                     return false;
                 }
             } catch (...) {
@@ -735,6 +781,18 @@ void Fiber::unregister_provision(const ServiceImpl* impl) noexcept {
             break;
         }
     }
+}
+
+void Fiber::replace_provision(const ServiceImpl* old_impl, const std::shared_ptr<ServiceImpl>& new_impl) {
+    if (!new_impl) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& slot : provisions_) {
+        if (slot.get() == old_impl) {
+            slot = new_impl;
+            return;
+        }
+    }
+    provisions_.push_back(new_impl);
 }
 
 bool Fiber::has_committed_service(std::string_view name, RealmId realm) const noexcept {

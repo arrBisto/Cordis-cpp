@@ -30,13 +30,13 @@ using ServiceCheck = std::function<bool(const Context&)>;
  * guarantee zero cyclic shared_ptr leaks.
  */
 struct ServiceImpl {
-    std::string name;
-    RealmId isolate = kInvalidRealm;
-    std::type_index type;
-    std::shared_ptr<void> value;
+    const std::string name;
+    const RealmId isolate = kInvalidRealm;
+    const std::type_index type;
+    const std::shared_ptr<void> value;
     std::weak_ptr<Context> ctx;
     std::weak_ptr<Fiber> owner;
-    ServiceCheck check;
+    const ServiceCheck check;
     std::atomic<bool> active{true};
     std::vector<std::weak_ptr<Fiber>> dependents;
 
@@ -106,6 +106,17 @@ public:
         std::shared_ptr<T> instance,
         ServiceCheck check = {}
     ) {
+        if (!check && instance) {
+            if constexpr (std::is_base_of_v<Service, T>) {
+                std::weak_ptr<T> weak_svc = instance;
+                check = [weak_svc](const Context& c) {
+                    if (auto svc = weak_svc.lock()) {
+                        return svc->check(c);
+                    }
+                    return false;
+                };
+            }
+        }
         return provide_erased(
             ctx,
             name,
